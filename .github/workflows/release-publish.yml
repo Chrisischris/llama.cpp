@@ -1,6 +1,13 @@
 name: Publish Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Successful Release workflow run id to publish'
+        required: true
+        default: '46699407643'
+        type: string
   workflow_run:
     workflows:
       - Release
@@ -9,7 +16,7 @@ on:
     branches:
       - master
 
-run-name: "Publish ${{ github.event.workflow_run.display_title }}"
+run-name: "Publish ${{ github.event.workflow_run.display_title || github.event.inputs.run_id }}"
 
 cache-mode: none
 permissions:
@@ -22,7 +29,7 @@ env:
 
 jobs:
   publish:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
 
     # Fine-grained permission
     # https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication#modifying-the-permissions-for-the-github_token
@@ -39,9 +46,30 @@ jobs:
       tag_name: ${{ steps.tag.outputs.name }}
 
     steps:
+      - name: Resolve release run
+        id: source
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          run_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
+          conclusion=$(jq -r '.conclusion' <<< "$run_json")
+          workflow=$(jq -r '.name' <<< "$run_json")
+          head_sha=$(jq -r '.head_sha' <<< "$run_json")
+          if [ "$workflow" != "Release" ] || [ "$conclusion" != "success" ] || [ -z "$head_sha" ] || [ "$head_sha" = "null" ]; then
+            echo "Run ${RUN_ID} is ${workflow} conclusion=${conclusion} sha=${head_sha}; need a successful Release run" >&2
+            exit 1
+          fi
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          delim="EOF_${RUN_ID}"
+          echo "commit_message<<${delim}" >> "$GITHUB_OUTPUT"
+          jq -r '.head_commit.message // empty' <<< "$run_json" >> "$GITHUB_OUTPUT"
+          echo "${delim}" >> "$GITHUB_OUTPUT"
+          echo "Using Release run ${RUN_ID} at ${head_sha}"
+
       - id: check
         env:
-          COMMIT_MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+          COMMIT_MESSAGE: ${{ github.event.workflow_run.head_commit.message || steps.source.outputs.commit_message }}
         run: |
           if echo "$COMMIT_MESSAGE" | grep -q '\[no release\]'; then
             echo "should_release=false" >> $GITHUB_OUTPUT
@@ -54,7 +82,7 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || steps.source.outputs.head_sha }}
           fetch-depth: 0
           ssh-key: ${{ secrets.DEPLOY_KEY_RELEASE }}
 
@@ -69,7 +97,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ./artifact
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
           github-token: ${{ github.token }}
           merge-multiple: true
           skip-decompress: true
@@ -123,7 +151,7 @@ jobs:
         with:
           name: llama-ui.zip
           path: ./ui-dist
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Package UI
@@ -147,12 +175,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.tag.outputs.name }}
-          commitish: ${{ github.event.workflow_run.head_sha }}
+          commitish: ${{ github.event.workflow_run.head_sha || steps.source.outputs.head_sha }}
           prerelease: true
           body: |
             <details open>
 
-            ${{ github.event.workflow_run.head_commit.message }}
+            ${{ github.event.workflow_run.head_commit.message || steps.source.outputs.commit_message }}
 
             </details>
 
@@ -244,6 +272,6 @@ jobs:
     uses: ./.github/workflows/ui-publish.yml
     with:
       version_tag: ${{ needs.publish.outputs.tag_name }}
-      run_id: ${{ github.event.workflow_run.id }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
     secrets:
       hf_token: ${{ secrets.HF_TOKEN_UI_STATIC_OUTPUT }}
