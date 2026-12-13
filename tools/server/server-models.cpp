@@ -2227,7 +2227,7 @@ void server_models_routes::init_routes() {
         }
         server_models::load_options load_opts;
         load_opts.extra_args = extra_args;
-        models.load(name, load_opts);
+        models.load(meta->name, load_opts);
         res_ok(res, {{"success", true}});
         return res;
     };
